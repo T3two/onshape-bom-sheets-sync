@@ -400,8 +400,9 @@ export async function fetchOnshapeBom(params: {
   const safeEid = encodeURIComponent(params.eid);
 
   const query = new URLSearchParams({
-    indented: "false",
-    multiLevel: "false",
+    // Request the complete flattened component list, including nested subassemblies.
+    indented: "true",
+    multiLevel: "true",
     generateIfAbsent: "true",
     includeExcluded: "false",
   });

@@ -172,7 +172,7 @@ export function buildSheetFormattingRequests(params: {
   const { sheetId, headerRowNumber, dataRowCount, totalColumns } = params;
   const headerRowIndex = headerRowNumber - 1; // 0-indexed
   const endRowIndex = Math.max(headerRowIndex + 1, headerRowIndex + 1 + dataRowCount);
-  const managedEndCol = Math.min(totalColumns, MANAGED_COLUMN_COUNT);
+  const managedEndCol = totalColumns;
 
   const requests: Array<Record<string, unknown>> = [
     // Freeze through header row
@@ -363,7 +363,7 @@ export function buildSheetFormattingRequests(params: {
             startRowIndex: headerRowIndex,
             endRowIndex: endRowIndex,
             startColumnIndex: 0,
-            endColumnIndex: Math.max(managedEndCol - 1, 1),
+            endColumnIndex: managedEndCol,
           },
         },
       },
@@ -390,7 +390,7 @@ export function buildSheetFormattingRequests(params: {
           sheetId,
           dimension: "COLUMNS",
           startIndex: 0,
-          endIndex: SYNC_KEY_COL_INDEX,
+          endIndex: totalColumns,
         },
       },
     },

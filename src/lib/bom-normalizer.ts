@@ -294,6 +294,10 @@ function mergeDuplicateBomItems(existing: BomItem, incoming: BomItem): BomItem {
     vendor: existing.vendor ?? incoming.vendor,
     partType: existing.partType ?? incoming.partType,
     onshapeUrl: existing.onshapeUrl ?? incoming.onshapeUrl,
+    customFields: {
+      ...(existing.customFields ?? {}),
+      ...(incoming.customFields ?? {}),
+    },
     quantity: Number((existing.quantity + incoming.quantity).toFixed(4)),
     name:
       existing.name && existing.name !== "Unnamed Component"

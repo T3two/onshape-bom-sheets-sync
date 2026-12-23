@@ -480,7 +480,63 @@ export async function fetchOnshapeBom(params: {
       }
     }
 
-    finalItems = Array.from(grouped.values()).map((instance, index) => ({
+    interface PartSummary {
+      name?: string;
+      description?: string;
+      partNumber?: string;
+      revision?: string;
+      partId?: string;
+      elementId?: string;
+    }
+
+    // The assembly-instance fallback does not reliably include part metadata.
+    // Resolve the source Part Studio once per document/element so Part Number,
+    // Description and Revision remain populated even when the BOM endpoint
+    // returns an empty table.
+    const partMetadata = new Map<string, PartSummary>();
+    let fallbackSession = result.session;
+
+    const sourceGroups = new Map<string, {
+      documentId: string;
+      elementId: string;
+    }>();
+
+    for (const instance of grouped.values()) {
+      if (!instance.partId || !instance.documentId || !instance.elementId) continue;
+      const key = `${instance.documentId}:${instance.elementId}`;
+      if (!sourceGroups.has(key)) {
+        sourceGroups.set(key, {
+          documentId: instance.documentId,
+          elementId: instance.elementId,
+        });
+      }
+    }
+
+    for (const [sourceKey, source] of sourceGroups) {
+      try {
+        const partsResult = await onshapeFetchJson<PartSummary[]>(
+          fallbackSession,
+          `/api/v6/parts/d/${encodeURIComponent(source.documentId)}/${params.wvm}/${safeWvmId}/e/${encodeURIComponent(source.elementId)}?withThumbnails=false&includePropertyDefaults=false`
+        );
+        fallbackSession = partsResult.session;
+        for (const part of partsResult.data ?? []) {
+          if (part.partId) {
+            partMetadata.set(`${sourceKey}:${part.partId}`, part);
+          }
+        }
+      } catch {
+        // The assembly instances are still useful if a source Part Studio
+        // cannot be queried, so keep the fallback non-fatal.
+      }
+    }
+
+    finalItems = Array.from(grouped.values()).map((instance, index) => {
+      const metadata =
+        instance.partId && instance.documentId && instance.elementId
+          ? partMetadata.get(`${instance.documentId}:${instance.elementId}:${instance.partId}`)
+          : undefined;
+
+      return {
       stableKey: instance.partId
         ? `src:${instance.documentId ?? params.did}:${instance.elementId ?? params.eid}:${instance.partId}:${instance.configuration ?? instance.fullConfiguration ?? ""}`
         : `name:${instance.name}`,
@@ -488,16 +544,20 @@ export async function fetchOnshapeBom(params: {
         ? [instance.documentId ?? params.did, instance.elementId ?? params.eid, instance.partId].join(":")
         : undefined,
       itemNumber: String(index + 1),
-      partNumber: instance.partNumber,
-      name: instance.name ?? "Unnamed Component",
-      description: instance.description,
+      partNumber: instance.partNumber ?? metadata?.partNumber,
+      name: instance.name ?? metadata?.name ?? "Unnamed Component",
+      description: instance.description ?? metadata?.description,
       quantity: instance.count,
-      revision: instance.revision,
+      revision: instance.revision ?? metadata?.revision,
       partType: instance.type,
-      onshapeUrl: instance.documentId && instance.elementId
-        ? `${apiBaseUrl}/documents/${encodeURIComponent(instance.documentId)}/${params.wvm}/${encodeURIComponent(safeWvmId)}/e/${encodeURIComponent(instance.elementId)}`
-        : undefined,
-    }));
+        onshapeUrl: instance.documentId && instance.elementId
+          ? `${apiBaseUrl}/documents/${encodeURIComponent(instance.documentId)}/${params.wvm}/${encodeURIComponent(safeWvmId)}/e/${encodeURIComponent(instance.elementId)}`
+          : undefined,
+      };
+    });
+
+    // Keep any refreshed OAuth session obtained while resolving part metadata.
+    result.session = fallbackSession;
 
     if (definition.didRefresh) {
       // The refreshed session is returned by the outer function below.

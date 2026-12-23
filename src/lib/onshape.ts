@@ -251,8 +251,9 @@ export async function listOnshapeDocuments(
   query?: string
 ): Promise<{ documents: OnshapeDocument[]; session: OAuthSession; didRefresh: boolean }> {
   const params = new URLSearchParams({
+    ownerType: "1",
     offset: "0",
-    limit: "50",
+    limit: "20",
     sortColumn: "modifiedAt",
     sortOrder: "desc",
   });

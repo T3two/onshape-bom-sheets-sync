@@ -50,6 +50,9 @@ export interface RawOnshapeBomResponse {
     name?: string;
     formatVersion?: string;
     headers?: RawOnshapeBomHeader[];
+    // Onshape's current BOM JSON uses "items" for the non-header rows.
+    // Keep "rows" as a compatibility fallback for older payload shapes.
+    items?: RawOnshapeBomRow[];
     rows?: RawOnshapeBomRow[];
   };
 }
@@ -215,13 +218,15 @@ function readRowFieldMap(
   headerIdToField: Map<string, CanonicalField>
 ): Partial<Record<CanonicalField, unknown>> {
   const result: Partial<Record<CanonicalField, unknown>> = {};
+  const assign = (canonical: CanonicalField | undefined, value: unknown) => {
+    if (canonical && result[canonical] === undefined && value !== undefined) {
+      result[canonical] = value;
+    }
+  };
 
   if (row.headerIdToValue && typeof row.headerIdToValue === "object") {
     for (const [headerId, value] of Object.entries(row.headerIdToValue)) {
-      const canonical = headerIdToField.get(headerId);
-      if (canonical && result[canonical] === undefined) {
-        result[canonical] = value;
-      }
+      assign(headerIdToField.get(headerId), value);
     }
   }
 
@@ -229,9 +234,34 @@ function readRowFieldMap(
   for (const entry of entryList) {
     const key = entry.propertyId ?? entry.headerId;
     if (!key) continue;
-    const canonical = headerIdToField.get(key);
-    if (canonical && result[canonical] === undefined) {
-      result[canonical] = entry.value;
+    assign(headerIdToField.get(key), entry.value);
+  }
+
+  // Current Onshape BOM JSON can expose standard/custom BOM properties directly
+  // on each item rather than through headerIdToValue/entries.
+  const raw = row as unknown as Record<string, unknown>;
+  for (const [key, value] of Object.entries(raw)) {
+    const normalized = normalizeToken(key);
+    const directField = (Object.entries(FIELD_ALIASES) as Array<
+      [CanonicalField, string[]]
+    >).find(([, aliases]) => aliases.includes(normalized))?.[0];
+    assign(directField, value);
+  }
+
+  // Some payloads put property cells under a generic properties object.
+  for (const containerKey of ["properties", "propertyValues", "cells", "values"]) {
+    const container = raw[containerKey];
+    if (!container || typeof container !== "object" || Array.isArray(container)) continue;
+    for (const [key, value] of Object.entries(container as Record<string, unknown>)) {
+      const normalized = normalizeToken(key);
+      const directField = (Object.entries(FIELD_ALIASES) as Array<
+        [CanonicalField, string[]]
+      >).find(([, aliases]) => aliases.includes(normalized))?.[0];
+      assign(directField, value);
+
+      if (headerIdToField.has(key)) {
+        assign(headerIdToField.get(key), value);
+      }
     }
   }
 
@@ -270,7 +300,17 @@ export function normalizeOnshapeBom(
   context: NormalizeBomContext = {}
 ): BomItem[] {
   const bomTable = payload?.bomTable;
-  if (!bomTable || !Array.isArray(bomTable.rows)) {
+  if (!bomTable) {
+    return [];
+  }
+
+  const rows = Array.isArray(bomTable.items)
+    ? bomTable.items
+    : Array.isArray(bomTable.rows)
+      ? bomTable.rows
+      : [];
+
+  if (rows.length === 0) {
     return [];
   }
 
@@ -288,7 +328,7 @@ export function normalizeOnshapeBom(
   const mergedByKey = new Map<string, BomItem>();
   const orderedKeys: string[] = [];
 
-  bomTable.rows.forEach((row, index) => {
+  rows.forEach((row, index) => {
     if (row.excluded) return;
 
     const fieldMap = readRowFieldMap(row, headerIdToField);

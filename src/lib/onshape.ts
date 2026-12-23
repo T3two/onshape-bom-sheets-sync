@@ -1,0 +1,441 @@
+import {
+  RawOnshapeBomResponse,
+  computeBomTotals,
+  normalizeOnshapeBom,
+} from "./bom-normalizer";
+import { getOnshapeConfig } from "./env";
+import { AppError } from "./errors";
+import {
+  BomResponse,
+  OAuthSession,
+  OnshapeDocument,
+  OnshapeElement,
+  OnshapeRef,
+  WvmType,
+} from "./types";
+
+const ONSHAPE_SCOPES = "OAuth2Read OAuth2ReadPII";
+const EXPIRY_BUFFER_MS = 60_000;
+
+interface OnshapeTokenResponse {
+  access_token: string;
+  refresh_token?: string;
+  expires_in?: number;
+  token_type?: string;
+}
+
+export function buildOnshapeAuthorizeUrl(state: string): string {
+  const cfg = getOnshapeConfig();
+  if (!cfg) {
+    throw new AppError(
+      "Onshape OAuth is not configured on the server. Set ONSHAPE_CLIENT_ID, ONSHAPE_CLIENT_SECRET, and ONSHAPE_REDIRECT_URI.",
+      500,
+      "CONFIG_ERROR"
+    );
+  }
+  const params = new URLSearchParams({
+    response_type: "code",
+    client_id: cfg.clientId,
+    redirect_uri: cfg.redirectUri,
+    scope: ONSHAPE_SCOPES,
+    state,
+  });
+  return `${cfg.oauthUrl}/oauth/authorize?${params.toString()}`;
+}
+
+export async function exchangeOnshapeCode(code: string): Promise<OAuthSession> {
+  const cfg = getOnshapeConfig();
+  if (!cfg) {
+    throw new AppError("Onshape OAuth is not configured.", 500, "CONFIG_ERROR");
+  }
+
+  const body = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: cfg.redirectUri,
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+  });
+
+  const res = await fetch(`${cfg.oauthUrl}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    throw new AppError(
+      "Unable to connect to Onshape. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  const tokens = (await res.json()) as OnshapeTokenResponse;
+  if (!tokens.access_token) {
+    throw new AppError(
+      "Unable to connect to Onshape. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  const expiresInSec = typeof tokens.expires_in === "number" ? tokens.expires_in : 3600;
+  return {
+    accessToken: tokens.access_token,
+    refreshToken: tokens.refresh_token,
+    expiresAt: Date.now() + expiresInSec * 1000,
+  };
+}
+
+export async function refreshOnshapeSession(session: OAuthSession): Promise<OAuthSession> {
+  const cfg = getOnshapeConfig();
+  if (!cfg) {
+    throw new AppError("Onshape OAuth is not configured.", 500, "CONFIG_ERROR");
+  }
+  if (!session.refreshToken) {
+    throw new AppError(
+      "Your Onshape session has expired. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  const body = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: session.refreshToken,
+    client_id: cfg.clientId,
+    client_secret: cfg.clientSecret,
+  });
+
+  const res = await fetch(`${cfg.oauthUrl}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: body.toString(),
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    throw new AppError(
+      "Unable to refresh your Onshape session. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  const tokens = (await res.json()) as OnshapeTokenResponse;
+  if (!tokens.access_token) {
+    throw new AppError(
+      "Unable to refresh your Onshape session. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  const expiresInSec = typeof tokens.expires_in === "number" ? tokens.expires_in : 3600;
+  return {
+    ...session,
+    accessToken: tokens.access_token,
+    // Onshape rotates refresh tokens on every refresh
+    refreshToken: tokens.refresh_token ?? session.refreshToken,
+    expiresAt: Date.now() + expiresInSec * 1000,
+  };
+}
+
+export async function onshapeFetchJson<T>(
+  initialSession: OAuthSession,
+  path: string
+): Promise<{ data: T; session: OAuthSession; didRefresh: boolean }> {
+  const cfg = getOnshapeConfig();
+  if (!cfg) {
+    throw new AppError("Onshape OAuth is not configured.", 500, "CONFIG_ERROR");
+  }
+
+  let session = initialSession;
+  let didRefresh = false;
+
+  if (Date.now() >= session.expiresAt - EXPIRY_BUFFER_MS) {
+    session = await refreshOnshapeSession(session);
+    didRefresh = true;
+  }
+
+  const makeRequest = (accessToken: string) =>
+    fetch(`${cfg.apiBaseUrl}${path}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: "application/json",
+      },
+      cache: "no-store",
+    });
+
+  let res = await makeRequest(session.accessToken);
+
+  if (res.status === 401 && session.refreshToken && !didRefresh) {
+    session = await refreshOnshapeSession(session);
+    didRefresh = true;
+    res = await makeRequest(session.accessToken);
+  }
+
+  if (res.status === 401 || res.status === 403) {
+    throw new AppError(
+      "Unable to connect to Onshape. Please authenticate again.",
+      401,
+      "ONSHAPE_AUTH_ERROR"
+    );
+  }
+
+  if (!res.ok) {
+    if (path.includes("/bom")) {
+      throw new AppError(
+        "The Bill of Materials could not be retrieved for this assembly. Confirm the assembly exists and you have read permission.",
+        res.status === 404 ? 404 : 502,
+        "BOM_UNAVAILABLE"
+      );
+    }
+    throw new AppError(
+      "Onshape returned an error while loading your CAD data. Please try again.",
+      res.status === 404 ? 404 : 502,
+      "EXTERNAL_API_ERROR"
+    );
+  }
+
+  const data = (await res.json()) as T;
+  return { data, session, didRefresh };
+}
+
+export async function fetchOnshapeUserInfo(session: OAuthSession): Promise<{
+  name?: string;
+  email?: string;
+  session: OAuthSession;
+  didRefresh: boolean;
+}> {
+  const result = await onshapeFetchJson<{
+    name?: string;
+    email?: string;
+    firstName?: string;
+    lastName?: string;
+  }>(session, "/api/v6/users/sessioninfo");
+
+  const fullName =
+    result.data.name ||
+    [result.data.firstName, result.data.lastName].filter(Boolean).join(" ").trim() ||
+    undefined;
+
+  return {
+    name: fullName,
+    email: result.data.email || undefined,
+    session: {
+      ...result.session,
+      userName: fullName,
+      userEmail: result.data.email || undefined,
+    },
+    didRefresh: result.didRefresh,
+  };
+}
+
+interface RawDocumentsPage {
+  items?: Array<{
+    id: string;
+    name: string;
+    description?: string;
+    modifiedAt?: string;
+    owner?: { name?: string };
+    defaultWorkspace?: { id: string; name: string };
+  }>;
+}
+
+export async function listOnshapeDocuments(
+  session: OAuthSession,
+  query?: string
+): Promise<{ documents: OnshapeDocument[]; session: OAuthSession; didRefresh: boolean }> {
+  const params = new URLSearchParams({
+    offset: "0",
+    limit: "50",
+    sortColumn: "modifiedAt",
+    sortOrder: "desc",
+  });
+  if (query && query.trim()) {
+    params.set("q", query.trim());
+  }
+
+  const result = await onshapeFetchJson<RawDocumentsPage>(
+    session,
+    `/api/v6/documents?${params.toString()}`
+  );
+
+  const documents: OnshapeDocument[] = (result.data.items ?? []).map((doc) => ({
+    id: doc.id,
+    name: doc.name,
+    description: doc.description || undefined,
+    modifiedAt: doc.modifiedAt || undefined,
+    ownerName: doc.owner?.name || undefined,
+    defaultWorkspace: doc.defaultWorkspace
+      ? { id: doc.defaultWorkspace.id, name: doc.defaultWorkspace.name }
+      : undefined,
+  }));
+
+  return { documents, session: result.session, didRefresh: result.didRefresh };
+}
+
+interface RawWorkspaceOrVersion {
+  id: string;
+  name: string;
+  description?: string;
+  createdAt?: string;
+  modifiedAt?: string;
+}
+
+export async function listOnshapeRefs(
+  initialSession: OAuthSession,
+  did: string
+): Promise<{ refs: OnshapeRef[]; session: OAuthSession; didRefresh: boolean }> {
+  const safeDid = encodeURIComponent(did);
+  const wsResult = await onshapeFetchJson<RawWorkspaceOrVersion[]>(
+    initialSession,
+    `/api/v6/documents/d/${safeDid}/workspaces`
+  );
+
+  let session = wsResult.session;
+  let didRefresh = wsResult.didRefresh;
+
+  let versions: RawWorkspaceOrVersion[] = [];
+  try {
+    const verResult = await onshapeFetchJson<RawWorkspaceOrVersion[]>(
+      session,
+      `/api/v6/documents/d/${safeDid}/versions`
+    );
+    versions = verResult.data ?? [];
+    session = verResult.session;
+    didRefresh = didRefresh || verResult.didRefresh;
+  } catch (err) {
+    // Some documents/permissions may not expose versions; rethrow auth errors only
+    if (err instanceof AppError && err.code === "ONSHAPE_AUTH_ERROR") {
+      throw err;
+    }
+  }
+
+  const workspaces: OnshapeRef[] = (wsResult.data ?? []).map((w) => ({
+    id: w.id,
+    name: w.name,
+    type: "w",
+    description: w.description || undefined,
+    createdAt: w.createdAt || undefined,
+    modifiedAt: w.modifiedAt || undefined,
+  }));
+
+  const versionRefs: OnshapeRef[] = versions
+    .slice()
+    .reverse()
+    .slice(0, 30)
+    .map((v) => ({
+      id: v.id,
+      name: v.name,
+      type: "v",
+      description: v.description || undefined,
+      createdAt: v.createdAt || undefined,
+      modifiedAt: v.modifiedAt || undefined,
+    }));
+
+  return {
+    refs: [...workspaces, ...versionRefs],
+    session,
+    didRefresh,
+  };
+}
+
+interface RawElement {
+  id: string;
+  name: string;
+  type: string;
+  elementType?: string;
+}
+
+export async function listOnshapeAssemblies(
+  session: OAuthSession,
+  did: string,
+  wvm: WvmType,
+  wvmId: string
+): Promise<{ assemblies: OnshapeElement[]; session: OAuthSession; didRefresh: boolean }> {
+  const safeDid = encodeURIComponent(did);
+  const safeWvmId = encodeURIComponent(wvmId);
+
+  const result = await onshapeFetchJson<RawElement[]>(
+    session,
+    `/api/v6/documents/d/${safeDid}/${wvm}/${safeWvmId}/elements?elementType=ASSEMBLY`
+  );
+
+  const assemblies: OnshapeElement[] = (result.data ?? [])
+    .filter((el) => {
+      const kind = (el.elementType ?? el.type ?? "").toUpperCase();
+      return kind === "ASSEMBLY";
+    })
+    .map((el) => ({
+      id: el.id,
+      name: el.name,
+      type: el.type,
+      elementType: el.elementType,
+    }));
+
+  return { assemblies, session: result.session, didRefresh: result.didRefresh };
+}
+
+export async function fetchOnshapeBom(params: {
+  session: OAuthSession;
+  did: string;
+  documentName?: string;
+  wvm: WvmType;
+  wvmId: string;
+  refName?: string;
+  eid: string;
+  assemblyName?: string;
+}): Promise<{ bom: BomResponse; session: OAuthSession; didRefresh: boolean }> {
+  const cfg = getOnshapeConfig();
+  const apiBaseUrl = cfg?.apiBaseUrl ?? "https://cad.onshape.com";
+
+  const safeDid = encodeURIComponent(params.did);
+  const safeWvmId = encodeURIComponent(params.wvmId);
+  const safeEid = encodeURIComponent(params.eid);
+
+  const query = new URLSearchParams({
+    indented: "false",
+    multiLevel: "false",
+    generateIfAbsent: "true",
+    includeExcluded: "false",
+  });
+
+  const result = await onshapeFetchJson<RawOnshapeBomResponse>(
+    params.session,
+    `/api/v6/assemblies/d/${safeDid}/${params.wvm}/${safeWvmId}/e/${safeEid}/bom?${query.toString()}`
+  );
+
+  const items = normalizeOnshapeBom(result.data, {
+    apiBaseUrl,
+    documentId: params.did,
+    wvm: params.wvm,
+    wvmId: params.wvmId,
+    elementId: params.eid,
+  });
+
+  const totals = computeBomTotals(items);
+  const sourceUrl = `${apiBaseUrl}/documents/${safeDid}/${params.wvm}/${safeWvmId}/e/${safeEid}`;
+
+  const bom: BomResponse = {
+    documentId: params.did,
+    documentName: params.documentName ?? "Onshape Document",
+    wvm: params.wvm,
+    wvmId: params.wvmId,
+    refName: params.refName ?? (params.wvm === "w" ? "Workspace" : "Version"),
+    elementId: params.eid,
+    assemblyName: params.assemblyName ?? result.data.bomTable?.name ?? "Assembly",
+    items,
+    retrievedAt: new Date().toISOString(),
+    totalComponents: totals.totalComponents,
+    totalQuantity: totals.totalQuantity,
+    sourceUrl,
+    isDemo: false,
+  };
+
+  return { bom, session: result.session, didRefresh: result.didRefresh };
+}

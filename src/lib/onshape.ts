@@ -14,7 +14,7 @@ import {
   WvmType,
 } from "./types";
 
-const ONSHAPE_SCOPES = "OAuth2Read OAuth2ReadPII";
+const ONSHAPE_SCOPES = "OAuth2Read";
 const EXPIRY_BUFFER_MS = 60_000;
 
 interface OnshapeTokenResponse {

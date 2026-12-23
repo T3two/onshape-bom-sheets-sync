@@ -555,56 +555,75 @@ export function buildSyncedSheetValues(params: {
   syncedAtIso: string;
 }): {
   values: Array<Array<string | number>>;
-  headerRowNumber: number; // 1-indexed
+  headerRowNumber: number;
   totalColumns: number;
   dataRowCount: number;
 } {
   const { incomingItems, parsed, diff, documentName, assemblyName, syncedAtIso } = params;
 
+  // Columns configured in the Onshape BOM are first-class managed columns.
+  // Their names are taken directly from the BOM data instead of maintaining
+  // another hard-coded list in this app.
+  const dynamicNames: string[] = [];
+  const seenDynamic = new Set<string>();
+  for (const item of incomingItems) {
+    for (const name of Object.keys(item.customFields ?? {})) {
+      const trimmed = name.trim();
+      const key = normalizeHeader(trimmed);
+      if (!trimmed || seenDynamic.has(key)) continue;
+      seenDynamic.add(key);
+      dynamicNames.push(trimmed);
+    }
+  }
+
   const extraHeaders = parsed.headerMapping?.extraHeaders ?? [];
+  const dynamicStart = MANAGED_COLUMN_COUNT;
+  const dynamicIndexByName = new Map<string, number>();
+  dynamicNames.forEach((name, index) => {
+    dynamicIndexByName.set(normalizeHeader(name), dynamicStart + index);
+  });
+
+  // Preserve user-created columns, but don't duplicate a column that is now
+  // sourced directly from Onshape.
+  const preservedExtras = extraHeaders.filter(
+    (extra) => !dynamicIndexByName.has(normalizeHeader(extra.name))
+  );
+
+  const remappedExtras = new Map<number, number>();
+  let nextExtraCol = dynamicStart + dynamicNames.length;
+  for (const extra of preservedExtras) {
+    const target = nextExtraCol++;
+    remappedExtras.set(extra.colIndex, target);
+  }
+
+  const finalTotalColumns = Math.max(
+    MANAGED_COLUMN_COUNT,
+    dynamicStart + dynamicNames.length,
+    nextExtraCol
+  );
+
+  const headerRow: string[] = new Array(finalTotalColumns).fill("");
+  MANAGED_SHEET_HEADERS.forEach((h, i) => {
+    headerRow[i] = h;
+  });
+  dynamicNames.forEach((name, index) => {
+    headerRow[dynamicStart + index] = name;
+  });
+  preservedExtras.forEach((extra) => {
+    const target = remappedExtras.get(extra.colIndex);
+    if (target !== undefined) headerRow[target] = extra.name;
+  });
+
   const extraCellsByIncomingKey = new Map<
     string,
     Array<{ colIndex: number; value: string }>
   >();
-
-  for (const entry of diff.unchanged) {
-    if (entry.existing.extraCells.length > 0) {
-      extraCellsByIncomingKey.set(entry.incoming.stableKey, entry.existing.extraCells);
-    }
-  }
-  for (const entry of diff.modified) {
+  for (const entry of [...diff.unchanged, ...diff.modified]) {
     if (entry.existing.extraCells.length > 0) {
       extraCellsByIncomingKey.set(entry.incoming.stableKey, entry.existing.extraCells);
     }
   }
 
-  const maxExtraCol = extraHeaders.reduce(
-    (max: number, h) => Math.max(max, h.colIndex + 1),
-    0
-  );
-  const totalColumns = Math.max(MANAGED_COLUMN_COUNT, maxExtraCol);
-
-  const headerRow: string[] = new Array(totalColumns).fill("");
-  MANAGED_SHEET_HEADERS.forEach((h, i) => {
-    headerRow[i] = h;
-  });
-
-  // Preserve custom user column headers (shifted cleanly if they collided with managed slots?
-  // Only place strictly past MANAGED_COLUMN_COUNT or if originally past it).
-  const remappedExtras = new Map<number, number>();
-  let nextExtraCol = MANAGED_COLUMN_COUNT;
-  for (const extra of extraHeaders) {
-    if (extra.colIndex >= MANAGED_COLUMN_COUNT) {
-      headerRow[extra.colIndex] = extra.name;
-      remappedExtras.set(extra.colIndex, extra.colIndex);
-    } else {
-      headerRow[nextExtraCol] = extra.name;
-      remappedExtras.set(extra.colIndex, nextExtraCol);
-      nextExtraCol++;
-    }
-  }
-
-  const finalTotalColumns = Math.max(totalColumns, nextExtraCol);
   const metadataRows = buildMetadataRows({ documentName, assemblyName, syncedAtIso });
 
   const dataRows: Array<Array<string | number>> = incomingItems.map((item) => {
@@ -616,9 +635,23 @@ export function buildSyncedSheetValues(params: {
           ? { colIndex: targetIndex, value: cell.value }
           : null;
       })
-      .filter((c): c is { colIndex: number; value: string } => c !== null);
+      .filter((cell): cell is { colIndex: number; value: string } => cell !== null);
 
-    return bomItemToSheetRow(item, mappedExtras, finalTotalColumns);
+    const dynamicCells = Object.entries(item.customFields ?? {})
+      .map(([name, value]) => {
+        const targetIndex = dynamicIndexByName.get(normalizeHeader(name));
+        return targetIndex !== undefined
+          ? { colIndex: targetIndex, value }
+          : null;
+      })
+      .filter((cell): cell is { colIndex: number; value: string } => cell !== null);
+
+    return bomItemToSheetRow(
+      item,
+      mappedExtras,
+      finalTotalColumns,
+      dynamicCells
+    );
   });
 
   const values: Array<Array<string | number>> = [
@@ -627,17 +660,14 @@ export function buildSyncedSheetValues(params: {
     ...dataRows,
   ];
 
-  // Ensure bottom unrelated content is preserved after a blank separator row
   if (parsed.bottomRows.length > 0) {
     values.push([""]);
-    for (const row of parsed.bottomRows) {
-      values.push(row);
-    }
+    for (const row of parsed.bottomRows) values.push(row);
   }
 
   return {
     values,
-    headerRowNumber: metadataRows.length + 1, // 6
+    headerRowNumber: metadataRows.length + 1,
     totalColumns: finalTotalColumns,
     dataRowCount: dataRows.length,
   };

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -94,6 +94,7 @@ export function BomSyncWorkspace() {
   const [selectedAssemblyId, setSelectedAssemblyId] = useState("");
 
   const [bom, setBom] = useState<BomResponse | null>(null);
+  const [bomTagPrefix, setBomTagPrefix] = useState("YYA#");
   const [loadingBom, setLoadingBom] = useState(false);
   const [onshapeError, setOnshapeError] = useState<string | null>(null);
 
@@ -425,15 +426,32 @@ export function BomSyncWorkspace() {
   }
 
   const effectiveTabName = customTabName.trim() || selectedTabName.trim();
+  const normalizedTagPrefix = bomTagPrefix.trim().toLowerCase();
+  const filteredBom = useMemo<BomResponse | null>(() => {
+    if (!bom) return null;
+    if (!normalizedTagPrefix) return bom;
+    const items = bom.items.filter((item) => {
+      const name = item.name?.trim().toLowerCase() ?? "";
+      const partNumber = item.partNumber?.trim().toLowerCase() ?? "";
+      return name.startsWith(normalizedTagPrefix) || partNumber.startsWith(normalizedTagPrefix);
+    });
+    return {
+      ...bom,
+      items,
+      totalComponents: items.length,
+      totalQuantity: Number(items.reduce((sum, item) => sum + item.quantity, 0).toFixed(4)),
+    };
+  }, [bom, normalizedTagPrefix]);
   const canPreviewSync = Boolean(
-    bom &&
+    filteredBom &&
+      filteredBom.items.length > 0 &&
       status?.google.connected &&
       selectedSpreadsheetId &&
       effectiveTabName
   );
 
   async function handleOpenSyncPreview() {
-    if (!bom) {
+    if (!filteredBom) {
       setBannerError("Retrieve an assembly BOM before syncing.");
       return;
     }
@@ -457,7 +475,7 @@ export function BomSyncWorkspace() {
         body: JSON.stringify({
           spreadsheetId: selectedSpreadsheetId,
           tabName: effectiveTabName,
-          items: bom.items,
+          items: filteredBom.items,
         }),
       });
 
@@ -480,7 +498,7 @@ export function BomSyncWorkspace() {
   }
 
   async function handleConfirmSync() {
-    if (!bom || !selectedSpreadsheetId || !effectiveTabName) return;
+    if (!filteredBom || !selectedSpreadsheetId || !effectiveTabName) return;
 
     setSyncExecuting(true);
     setSyncModalError(null);
@@ -500,7 +518,7 @@ export function BomSyncWorkspace() {
           tabName: resolvedTabName || effectiveTabName,
           documentName: bom.documentName,
           assemblyName: bom.assemblyName,
-          items: bom.items,
+          items: filteredBom.items,
         }),
       });
 
@@ -512,7 +530,7 @@ export function BomSyncWorkspace() {
       setPreviewOpen(false);
       setSyncDiff(null);
       setBannerSuccess(
-        `Synced ${bom.items.length} parts to "${resolvedSpreadsheetName || "Google Sheet"}" / ${data.tabName}.`
+        `Synced ${filteredBom.items.length} parts to "${resolvedSpreadsheetName || "Google Sheet"}" / ${data.tabName}.`
       );
 
       // Refresh tabs list if a new tab was auto-created
@@ -841,8 +859,32 @@ export function BomSyncWorkspace() {
         </section>
 
         {/* Step 2: BOM Preview Table */}
+        {bom && (
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded border border-line bg-surface px-3 py-2">
+            <div className="text-[11px] text-slate-500">
+              <span className="font-medium text-slate-700">Part tag filter</span>
+              <span className="ml-2">Only parts whose name or part number starts with this prefix are included in the preview and sync.</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                aria-label="Part tag prefix"
+                value={bomTagPrefix}
+                onChange={(e) => setBomTagPrefix(e.target.value)}
+                placeholder="YYA#"
+                className="h-8 w-28 rounded border border-line bg-surface px-2 text-xs font-mono text-slate-900 placeholder:text-slate-400 focus:border-accent focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setBomTagPrefix("")}
+                className="h-8 rounded border border-line bg-surface px-2.5 text-[11px] font-medium text-slate-600 hover:bg-surface-subtle"
+              >
+                Show all
+              </button>
+            </div>
+          </div>
+        )}
         <BomTable
-          bom={bom}
+          bom={filteredBom}
           loading={loadingBom}
           onRefresh={bom?.isDemo ? handleLoadDemoBom : retrieveBom}
           canRefresh={Boolean(bom?.isDemo || selectedAssemblyId)}

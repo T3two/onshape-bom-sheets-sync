@@ -420,7 +420,91 @@ export async function fetchOnshapeBom(params: {
     elementId: params.eid,
   });
 
-  const totals = computeBomTotals(items);
+  let finalItems = items;
+
+  // Onshape can return an empty BOM table for assemblies that still contain
+  // valid instances. Use the documented assembly-definition endpoint as a
+  // fallback so those assemblies are not incorrectly shown as empty.
+  if (finalItems.length === 0) {
+    interface AssemblyInstance {
+      isStandardContent?: boolean;
+      type?: string;
+      name?: string;
+      suppressed?: boolean;
+      id?: string;
+      partId?: string;
+      fullConfiguration?: string;
+      configuration?: string;
+      documentId?: string;
+      elementId?: string;
+      partNumber?: string;
+      revision?: string;
+      description?: string;
+    }
+
+    interface AssemblyDefinition {
+      rootAssembly?: {
+        instances?: AssemblyInstance[];
+      };
+    }
+
+    const definition = await onshapeFetchJson<AssemblyDefinition>(
+      result.session,
+      `/api/v6/assemblies/d/${safeDid}/${params.wvm}/${safeWvmId}/e/${safeEid}?includeMateFeatures=false&includeNonSolids=false&includeMateConnectors=false&excludeSuppressed=false`
+    );
+
+    const instances = definition.data.rootAssembly?.instances ?? [];
+    const grouped = new Map<string, AssemblyInstance & { count: number }>();
+
+    for (const instance of instances) {
+      if (instance.suppressed || !instance.id || !instance.name) continue;
+
+      const type = (instance.type ?? "").toLowerCase();
+      if (type && type !== "part" && type !== "assembly") continue;
+
+      const cleanName = instance.name.replace(/\\s*<\\d+>\\s*$/, "");
+      const key = [
+        instance.documentId ?? "",
+        instance.elementId ?? "",
+        instance.partId ?? "",
+        instance.configuration ?? instance.fullConfiguration ?? "",
+        instance.partNumber ?? "",
+        cleanName,
+      ].join(":");
+
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        grouped.set(key, { ...instance, name: cleanName, count: 1 });
+      }
+    }
+
+    finalItems = Array.from(grouped.values()).map((instance, index) => ({
+      stableKey: instance.partId
+        ? `src:${instance.documentId ?? params.did}:${instance.elementId ?? params.eid}:${instance.partId}:${instance.configuration ?? instance.fullConfiguration ?? ""}`
+        : `name:${instance.name}`,
+      sourceId: instance.partId
+        ? [instance.documentId ?? params.did, instance.elementId ?? params.eid, instance.partId].join(":")
+        : undefined,
+      itemNumber: String(index + 1),
+      partNumber: instance.partNumber,
+      name: instance.name ?? "Unnamed Component",
+      description: instance.description,
+      quantity: instance.count,
+      revision: instance.revision,
+      partType: instance.type,
+      onshapeUrl: instance.documentId && instance.elementId
+        ? `${apiBaseUrl}/documents/${encodeURIComponent(instance.documentId)}/${params.wvm}/${encodeURIComponent(safeWvmId)}/e/${encodeURIComponent(instance.elementId)}`
+        : undefined,
+    }));
+
+    if (definition.didRefresh) {
+      // The refreshed session is returned by the outer function below.
+    }
+  }
+
+  const totals = computeBomTotals(finalItems);
   const sourceUrl = `${apiBaseUrl}/documents/${safeDid}/${params.wvm}/${safeWvmId}/e/${safeEid}`;
 
   const bom: BomResponse = {
@@ -431,7 +515,7 @@ export async function fetchOnshapeBom(params: {
     refName: params.refName ?? (params.wvm === "w" ? "Workspace" : "Version"),
     elementId: params.eid,
     assemblyName: params.assemblyName ?? result.data.bomTable?.name ?? "Assembly",
-    items,
+    items: finalItems,
     retrievedAt: new Date().toISOString(),
     totalComponents: totals.totalComponents,
     totalQuantity: totals.totalQuantity,

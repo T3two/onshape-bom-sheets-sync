@@ -114,7 +114,7 @@ export function buildMetadataRows(params: {
 export function bomItemToSheetRow(
   item: BomItem,
   extraCells: Array<{ colIndex: number; value: string }> = [],
-  totalColumns = MANAGED_COLUMN_COUNT
+  totalColumns: number = MANAGED_COLUMN_COUNT
 ): Array<string | number> {
   const width = Math.max(
     totalColumns,

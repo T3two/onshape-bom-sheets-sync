@@ -579,8 +579,8 @@ export function buildSyncedSheetValues(params: {
   }
 
   const maxExtraCol = extraHeaders.reduce(
-    (max, h) => Math.max(max, h.colIndex + 1),
-    MANAGED_COLUMN_COUNT
+    (max: number, h) => Math.max(max, h.colIndex + 1),
+    0
   );
   const totalColumns = Math.max(MANAGED_COLUMN_COUNT, maxExtraCol);
 

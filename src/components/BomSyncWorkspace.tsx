@@ -516,8 +516,8 @@ export function BomSyncWorkspace() {
         body: JSON.stringify({
           spreadsheetId: selectedSpreadsheetId,
           tabName: resolvedTabName || effectiveTabName,
-          documentName: bom.documentName,
-          assemblyName: bom.assemblyName,
+          documentName: filteredBom.documentName,
+          assemblyName: filteredBom.assemblyName,
           items: filteredBom.items,
         }),
       });

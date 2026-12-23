@@ -215,9 +215,11 @@ export function deriveStableKey(item: {
 
 function readRowFieldMap(
   row: RawOnshapeBomRow,
-  headerIdToField: Map<string, CanonicalField>
-): Partial<Record<CanonicalField, unknown>> {
+  headerIdToField: Map<string, CanonicalField>,
+  customHeaderIdToName: Map<string, string>
+): { fields: Partial<Record<CanonicalField, unknown>>; customFields: Record<string, string> } {
   const result: Partial<Record<CanonicalField, unknown>> = {};
+  const customFields: Record<string, string> = {};
   const assign = (canonical: CanonicalField | undefined, value: unknown) => {
     if (canonical && result[canonical] === undefined && value !== undefined) {
       result[canonical] = value;
@@ -226,7 +228,13 @@ function readRowFieldMap(
 
   if (row.headerIdToValue && typeof row.headerIdToValue === "object") {
     for (const [headerId, value] of Object.entries(row.headerIdToValue)) {
-      assign(headerIdToField.get(headerId), value);
+      const canonical = headerIdToField.get(headerId);
+      assign(canonical, value);
+      if (!canonical) {
+        const name = customHeaderIdToName.get(headerId);
+        const text = extractCellString(value);
+        if (name && text !== undefined) customFields[name] = text;
+      }
     }
   }
 
@@ -234,7 +242,13 @@ function readRowFieldMap(
   for (const entry of entryList) {
     const key = entry.propertyId ?? entry.headerId;
     if (!key) continue;
-    assign(headerIdToField.get(key), entry.value);
+    const canonical = headerIdToField.get(key);
+    assign(canonical, entry.value);
+    if (!canonical) {
+      const name = customHeaderIdToName.get(key);
+      const text = extractCellString(entry.value);
+      if (name && text !== undefined) customFields[name] = text;
+    }
   }
 
   // Current Onshape BOM JSON can expose standard/custom BOM properties directly
@@ -265,7 +279,7 @@ function readRowFieldMap(
     }
   }
 
-  return result;
+  return { fields: result, customFields };
 }
 
 function mergeDuplicateBomItems(existing: BomItem, incoming: BomItem): BomItem {
@@ -316,10 +330,20 @@ export function normalizeOnshapeBom(
 
   const headers = Array.isArray(bomTable.headers) ? bomTable.headers : [];
   const headerIdToField = new Map<string, CanonicalField>();
+  const customHeaderIdToName = new Map<string, string>();
 
   for (const header of headers) {
     const field = resolveCanonicalField(header);
-    if (!field) continue;
+    if (!field) {
+      const customName = [header.name, header.propertyName]
+        .find((v): v is string => typeof v === "string" && v.trim().length > 0);
+      if (customName) {
+        if (header.id) customHeaderIdToName.set(header.id, customName.trim());
+        if (header.headerId) customHeaderIdToName.set(header.headerId, customName.trim());
+        if (header.propertyName) customHeaderIdToName.set(header.propertyName, customName.trim());
+      }
+      continue;
+    }
     if (header.id) headerIdToField.set(header.id, field);
     if (header.headerId) headerIdToField.set(header.headerId, field);
     if (header.propertyName) headerIdToField.set(header.propertyName, field);
@@ -331,7 +355,8 @@ export function normalizeOnshapeBom(
   rows.forEach((row, index) => {
     if (row.excluded) return;
 
-    const fieldMap = readRowFieldMap(row, headerIdToField);
+    const fieldMapResult = readRowFieldMap(row, headerIdToField, customHeaderIdToName);
+    const fieldMap = fieldMapResult.fields;
     const rawItemNumber =
       extractCellString(fieldMap.itemNumber) ??
       extractCellString(row.itemNumber) ??
@@ -367,6 +392,7 @@ export function normalizeOnshapeBom(
       vendor,
       partType,
       onshapeUrl,
+      customFields: fieldMapResult.customFields,
     };
 
     const existing = mergedByKey.get(stableKey);

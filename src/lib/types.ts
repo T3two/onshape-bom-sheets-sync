@@ -37,6 +37,8 @@ export interface BomItem {
   vendor?: string;
   partType?: string;
   onshapeUrl?: string;
+  /** Values from any additional columns configured in the Onshape BOM template. */
+  customFields?: Record<string, string>;
   /** Extension slot for future FRC purchasing/inventory fields. */
   extensions?: BomExtensionFields;
 }
